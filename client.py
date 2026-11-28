@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
 import time
 import socket
+import signal
 import json
-import screeninfo
+try:
+    import screeninfo
+except ImportError:
+    screeninfo = None
 import tkinter as tk
 import tkinter.font as tkFont
-from pygame import mixer
-import subprocess
-import sys
+
+from pathlib import Path
 import os
+from hall_screen import Kiosk, Receiver, display_id
 
 # ------------------------------------------------------------------------
 # 1) KONFIGURATION
 # ------------------------------------------------------------------------
-UDP_IP = ""
-UDP_PORT = 5005
+UDP_IP = os.environ.get("RADBALL_UDP_BIND", "")
+UDP_PORT = int(os.environ.get("RADBALL_DISPLAY_PORT", "5005"))
 DEFAULT_TIME = "0:00"
+receiver = Receiver(display_id(UDP_PORT), os.environ.get("RADBALL_DISPLAY_NAME") or socket.gethostname(), UDP_PORT)
+kiosk = Kiosk(receiver.id)
+start_kiosk = os.environ.get("RADBALL_START_MODE") == "kiosk" and bool(kiosk.default)
+allow_legacy = os.environ.get("RADBALL_LEGACY_DISCOVERY") == "1" and not start_kiosk
+desired_url = kiosk.default if start_kiosk else ""
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind((UDP_IP, UDP_PORT))
@@ -23,6 +32,7 @@ sock.setblocking(False)  # Non-blocking Socket
 
 sound_active = True
 try:
+    from pygame import mixer
     mixer.init()
     sound = mixer.Sound("bing.wav")
     schnaps_sound = mixer.Sound("schnaps.wav")
@@ -31,7 +41,9 @@ except Exception as e:
     sound_active = False
 
 time_str = DEFAULT_TIME
-last_data_received = time.monotonic()
+last_data_received = float("-inf")
+last_discovery = float("-inf")
+arrival_sample = []
 
 # Merkt sich den zuletzt angezeigten Text (Teamnamen)
 prev_team1_text = ""
@@ -43,12 +55,13 @@ TEAM_FONT_CACHE = {}  # dictionary: text -> tkFont.Font
 def reconnect_socket():
     """Schickt einen Broadcast, damit der Sender weiß, dass wir Daten brauchen."""
     try:
-        print("Reconnecting...")
-        sock2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        sock2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock2.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock2.sendto(b"Hello, I need data", ("255.255.255.255", 5006))
-        sock2.close()
+        target = (os.environ.get("RADBALL_DISCOVERY_HOST", "255.255.255.255"),
+                  int(os.environ.get("RADBALL_DISCOVERY_PORT", "5006")))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery:
+            discovery.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            discovery.sendto(json.dumps(receiver.beacon(time.monotonic())).encode(), target)
+            if allow_legacy and time.monotonic() >= receiver.until:
+                discovery.sendto(b"Hello, I need data", target)
     except Exception as e:
         print(f"Fehler beim Reconnect: {e}")
 
@@ -92,34 +105,77 @@ def auto_shrink_font(text: str, max_width: int, base_font_size: int,
             break
         size -= 1
         current_font.configure(size=-size)
+    if len(TEAM_FONT_CACHE) >= 256:
+        TEAM_FONT_CACHE.clear()
     TEAM_FONT_CACHE[text] = current_font
     return current_font
 
-def update_display(data: bytes):
+def update_display(data: bytes, address):
     """Bekommt neue Daten, aktualisiert Zeit, Teamnamen etc."""
-    global time_str, last_data_received
+    global time_str, last_data_received, arrival_sample, desired_url
     global prev_team1_text, prev_team2_text
     try:
         anzeige = json.loads(data)
-    except json.JSONDecodeError:
+    except (UnicodeError, ValueError, RecursionError):
         return
-    if anzeige.get("update"):
-        update_and_restart()
-
-    
+    if not isinstance(anzeige, dict) or not all(
+        isinstance(anzeige.get(key), (str, int)) and len(str(anzeige[key])) <= 12
+        for key in ("minutes", "seconds", "tore1", "tore2")
+    ):
+        return
+    if not all(isinstance(anzeige.get(key), str) and len(anzeige[key]) <= 140 for key in ("team1", "team2")):
+        return
+    now = time.monotonic()
+    overview = anzeige.get("overview")
+    if anzeige.get("view") == "results":
+        if not isinstance(overview, dict):
+            return
+        rows = overview.get("rows")
+        if not isinstance(rows, list) or len(rows) > 4 or any(
+            not isinstance(row, list) or len(row) != 3 or
+            not all(isinstance(cell, str) and len(cell) <= 100 for cell in row) for row in rows
+        ):
+            return
+        if not all(type(overview.get(key)) is int for key in ("page", "pages")):
+            return
+    if not receiver.accept(anzeige, address, now, allow_legacy):
+        return
+    desired_url = ""
+    if anzeige.get("view") == "results":
+        desired_url = kiosk.for_event(anzeige.get("event_id"))
+        result_heading.config(text=f"Ergebnisübersicht   ·   {overview['page']}/{overview['pages']}")
+        for index, labels in enumerate(result_rows):
+            values = rows[index] if index < len(rows) else ("", "", "")
+            for label, value in zip(labels, values):
+                label.config(text=value)
+        results.place(relx=0, rely=0, relwidth=1, relheight=1)
+        results.lift()
+    elif results.winfo_manager():
+        results.place_forget()
     last_data_received = time.monotonic()
+    if arrival_sample is not None:
+        arrival_sample.append(last_data_received)
+        if len(arrival_sample) == 101:
+            gaps = sorted((b - a) * 1000 for a, b in zip(arrival_sample, arrival_sample[1:]))
+            print(f"UDP-Empfang: 100 Paketabstände, Median {(gaps[49] + gaps[50]) / 2:.1f} ms, "
+                  f"P95 {gaps[94]:.1f} ms, Maximum {gaps[-1]:.1f} ms", flush=True)
+            arrival_sample = None
     current_time_str = f"{anzeige['minutes']}:{anzeige['seconds']}"
     zeit_anzeige.config(text=current_time_str)
-    if current_time_str == DEFAULT_TIME and time_str != DEFAULT_TIME:
+    if anzeige.get("view") == "results":
+        time_str = current_time_str
+    elif current_time_str == DEFAULT_TIME and time_str != DEFAULT_TIME:
         print(current_time_str)
         print(time_str)
         print(DEFAULT_TIME)
         time_str = DEFAULT_TIME
         if sound_active:
             sound.play()
+        else:
+            root.bell()
         print("bing")
     elif anzeige.get("schnaps"):
-        zeit_anzeige.config(text=f"{anzeige['schnapszahl']}!!!")
+        zeit_anzeige.config(text=f"{anzeige.get('schnapszahl', '')}!!!")
         if sound_active and not mixer.get_busy():
             schnaps_sound.play()
     else:
@@ -163,67 +219,69 @@ def update_display(data: bytes):
             weight=0,
             minsize=0
         )
-    # sicherstellen, dass Kivy/Tkinter das Grid sofort neu berechnet
-    root.update_idletasks()
+    if overlay.state() != "withdrawn":
+        overlay.withdraw()
 
 
 
-def show():
-    """Liest alle Pakete aus dem Socket, zeigt Overlay bei Timeout und schickt Broadcast."""
-    while True:
+def receive(_socket, _mask):
+    """Tk ruft diesen Handler auf, sobald der UDP-Socket lesbar ist."""
+    for _ in range(32):
         try:
-            data, addr = sock.recvfrom(1024)
-            update_display(data)
+            data, source = sock.recvfrom(8192)
         except BlockingIOError:
-            break
-        except Exception as e:
-            print(f"Fehler beim Empfang: {e}")
-            break
+            return
+        update_display(data, source[0])
+
+
+def check_connection():
+    global last_discovery, desired_url
+    if stopping:
+        close_app()
+        return
     now = time.monotonic()
-    if now - last_data_received > 1.0:
-        if overlay.state() == "withdrawn":
-            overlay.deiconify()
-        reconnect_socket()
-    else:
+    if now >= receiver.until:
+        desired_url = kiosk.default if start_kiosk else ""
+    showing_browser = kiosk.show(desired_url)
+    if showing_browser:
         if overlay.state() != "withdrawn":
             overlay.withdraw()
-    root.after(50, show)
+        if root.state() != "withdrawn":
+            root.withdraw()
+    else:
+        if root.state() == "withdrawn":
+            root.deiconify()
+        if now - last_data_received > 1 and overlay.state() == "withdrawn":
+            overlay.deiconify()
+    if now - last_discovery >= 1:
+        last_discovery = now
+        reconnect_socket()
+    root.after(100, check_connection)
 
-def update_and_restart():
-    """
-    Führt 'git pull' aus und startet das Script neu. 
-    Da diese Funktion per 'root.after' mit 2000ms Delay aufgerufen wird, 
-    werden die Ports freigegeben, bevor das Script neu gestartet wird.
-    """
-    try:
-        subprocess.check_call(["git", "pull"])
-        print("Repository aktualisiert. Starte Script neu...")
-    except subprocess.CalledProcessError as e:
-        print("Fehler beim Aktualisieren des Repositories:", e)
-        return
-    python = sys.executable
-    os.execv(python, [python] + sys.argv)
-
-# ------------------------------------------------------------------------
 # 3) GUI-AUFBAU
 # ------------------------------------------------------------------------
 root = tk.Tk()
-monitors = screeninfo.get_monitors()
+try:
+    monitors = screeninfo.get_monitors() if screeninfo else []
+except Exception:
+    monitors = []
+monitor_x = monitor_y = 0
 if not monitors:
     print("Keine Monitore gefunden, Standardwerte setzen ...")
-    screen_width, screen_height = 800, 600
+    screen_width, screen_height = root.winfo_screenwidth(), root.winfo_screenheight()
 else:
     try:
         monitor = monitors[1]
     except: 
         monitor = monitors[0]
+    monitor_x, monitor_y = monitor.x, monitor.y
     screen_width = monitor.width
     screen_height = monitor.height
-if len(monitors) == 1:
+if len(monitors) <= 1:
     root.configure(bg='black', cursor='none')
     root.attributes("-fullscreen", True)
 else:
-    root.geometry(f"{screen_width}x{screen_height}+{monitor.x}+{monitor.y}")
+    root.geometry(f"{screen_width}x{screen_height}{monitor_x:+d}{monitor_y:+d}")
     root.configure(bg='black', cursor='none')
     root.wm_overrideredirect(True)
 small = int(-0.14 * screen_height)
@@ -242,7 +300,7 @@ zeit_anzeige = tk.Label(
     pady=pad_y
 )
 zeit_anzeige.grid(row=2, column=0, columnspan=4, sticky="nsew")
-zeit_anzeige.config(text="no data")
+zeit_anzeige.config(text="")
 team1_anzeige = tk.Label(
     root, 
     font=('times', small, 'bold'), 
@@ -304,22 +362,56 @@ for c in range(4):
 # 4) OVERLAY: "NO DATA"
 # ------------------------------------------------------------------------
 overlay = tk.Toplevel(root)
-overlay.title("No Data Overlay")
-overlay.geometry(f"{screen_width}x{screen_height}+{monitor.x}+{monitor.y}")
+overlay.title("Willkommen")
+overlay.geometry(f"{screen_width}x{screen_height}{monitor_x:+d}{monitor_y:+d}")
 overlay.configure(bg='black')
 overlay.attributes("-topmost", True)
-overlay.overrideredirect(True)
-if len(monitors) == 1:
+if len(monitors) <= 1:
     overlay.attributes("-fullscreen", True)
+else:
+    overlay.overrideredirect(True)
 overlay_label = tk.Label(
     overlay, 
-    text="NO DATA", 
-    font=('times', int(-0.2 * screen_height), 'bold'), 
+    text=os.environ.get("RADBALL_WELCOME", "Willkommen zum Radball"),
+    wraplength=int(screen_width * .88),
+    font=('times', int(-0.085 * screen_height), 'bold'),
     bg='black', 
-    fg='red'
+    fg='#dbf6df'
 )
+results = tk.Frame(root, bg="#102c2a")
+result_heading = tk.Label(results, bg="#102c2a", fg="#cee9d9",
+                          font=("sans", -max(18, screen_height // 15), "bold"))
+result_heading.grid(row=0, column=0, columnspan=3, sticky="nsew")
+result_rows = []
+for row in range(1, 5):
+    labels = []
+    for col in range(3):
+        label = tk.Label(results, bg="#102c2a", fg="white", wraplength=int(screen_width * .38),
+                         font=("sans", -max(16, screen_height // 18)))
+        label.grid(row=row, column=col, sticky="nsew")
+        labels.append(label)
+    result_rows.append(labels)
+    results.grid_rowconfigure(row, weight=1)
+for column, weight in enumerate((4, 1, 4)):
+    results.grid_columnconfigure(column, weight=weight)
+image_path = os.environ.get("RADBALL_WELCOME_IMAGE")
+if image_path and Path(image_path).is_file():
+    try:
+        badge = tk.PhotoImage(file=image_path)
+        scale = max(1, (badge.width() + screen_width // 2 - 1) // max(1, screen_width // 2),
+                    (badge.height() + screen_height // 3 - 1) // max(1, screen_height // 3))
+        badge = badge.subsample(scale)
+        overlay_label.configure(image=badge, compound="top")
+    except tk.TclError:
+        pass
 overlay_label.pack(expand=True, fill=tk.BOTH)
-overlay.withdraw()
+manager_path = Path("/usr/share/radball/maintenance.py")
+if manager_path.is_file():
+    def open_maintenance():
+        import subprocess
+        subprocess.Popen(["/usr/bin/python3", str(manager_path)])
+        close_app()
+    tk.Button(overlay, text="Wartung", command=open_maintenance).pack(side="bottom")
 
 # ------------------------------------------------------------------------
 # 5) LOOP START
@@ -330,13 +422,28 @@ def close_app(event=None):
         overlay.destroy()
     except:
         pass
+    kiosk.show("")
     root.destroy()
 
 # Bind ESC an unsere close_app-Funktion
 root.bind("<Escape>", close_app)
 overlay.bind("<Escape>", close_app)
 
-root.after(50, show)
+stopping = False
+def stop_signal(_signum, _frame):
+    global stopping
+    stopping = True
+
+signal.signal(signal.SIGTERM, stop_signal)
+root.protocol("WM_DELETE_WINDOW", close_app)
+if hasattr(root.tk, "createfilehandler"):
+    root.tk.createfilehandler(sock, tk.READABLE, receive)
+else:
+    def poll_display():
+        receive(sock, None)
+        root.after(16, poll_display)
+    root.after(0, poll_display)
+root.after(0, check_connection)
 
 
 
